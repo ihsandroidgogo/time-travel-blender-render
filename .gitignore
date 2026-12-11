@@ -1,0 +1,16 @@
+# Pengaman: jangan sampai frame hasil render, file .blend, atau log
+# ikut ter-push ke repo (repo ini PUBLIC — semua orang bisa melihatnya).
+frames_*/
+out_*/
+*.blend
+*.blend1
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+# Jangan pernah ada kredensial di repo ini:
+.env
+*.pem
+*.key
+*token*
+*secret*

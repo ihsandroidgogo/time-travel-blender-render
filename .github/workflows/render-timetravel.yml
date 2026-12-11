@@ -1,0 +1,202 @@
+# Render Blender 3D "Time Travel Paradox" (Siberuang Clips) di GitHub Actions.
+#
+# CARA PAKAI (lengkap di README.md):
+#   1. Push folder ini sebagai repo PUBLIC di GitHub.
+#   2. Tab Actions -> "Render Time Travel Blender 3D" -> Run workflow.
+#   3. Pilih scene: "all" (12 scene tersisa) atau satu scene saja (untuk
+#      mengulang scene yang gagal). Unduh artifact frames-<scene> per scene.
+#
+# KENAPA MATRIX PER SCENE:
+#   - Satu job GitHub Actions maksimal 6 jam. Scene terberat (f2, 249 frame)
+#     butuh ~1-2,5 jam, jadi satu job per scene aman.
+#   - 12 job jalan paralel (batas job paralel repo public: 20), jadi total
+#     wall-clock kira-kira = job terlama, bukan jumlah semua job.
+#   - Satu scene gagal tidak membatalkan scene lain (fail-fast: false);
+#     ulangi saja lewat "Re-run failed jobs" di UI Actions.
+#
+# CATATAN TEKNIS:
+#   - Scene script membangun scene dari kode (tt_common.py + tt_full.py) dan
+#     TIDAK membaca file .blend — .blend hanya ditulis sebagai output.
+#   - tt_common.py memakai BASE hardcode ~/workspace/siberuang-clips/
+#     blender-timetravel, jadi workflow menyalin isi repo ke path itu di runner.
+#   - Render idempotent per potongan 15 frame: frame PNG yang sudah valid
+#     dilewati (valid_png di tt_full.py), jadi job yang diulang tidak
+#     me-render ulang frame yang sudah jadi.
+#   - Blender 4.2.9 diunduh dari CDN resmi Blender (fallback: mirror NLUUG).
+#     Runner GitHub tidak punya GPU: render EEVEE Next jalan di Mesa
+#     llvmpipe (software GL) di bawah Xvfb — lebih lambat dari GPU, tapi
+#     stabil dan tidak mati seperti VM yang restart berulang.
+#   - a_v3 (90/90) dan b_v3 (90/90) SUDAH selesai di VM — tidak ada di matrix.
+#     Bila suatu saat frame a/b rusak, tambahkan manual ke matrix di bawah.
+name: Render Time Travel Blender 3D
+
+on:
+  workflow_dispatch:
+    inputs:
+      scene:
+        description: "Scene yang dirender (all = 12 scene tersisa)"
+        type: choice
+        default: all
+        options:
+          - all
+          - c1
+          - c2
+          - d1
+          - d2
+          - e1
+          - e2
+          - f1
+          - f2
+          - g
+          - g2
+          - h
+          - i
+
+permissions:
+  contents: read
+
+env:
+  BLENDER_VERSION: 4.2.9
+  BLENDER_URL: https://download.blender.org/release/Blender4.2/blender-4.2.9-linux-x64.tar.xz
+  BLENDER_MIRROR_URL: https://ftp.nluug.nl/pub/graphics/blender/release/Blender4.2/blender-4.2.9-linux-x64.tar.xz
+  # Path yang diharapkan tt_common.py (BASE hardcode di sana).
+  PROJECT_DIR: /home/runner/workspace/siberuang-clips/blender-timetravel
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Tentukan daftar scene
+        id: set-matrix
+        env:
+          SCENE_INPUT: ${{ inputs.scene }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          # (tag, nama file script, folder frame, jumlah frame)
+          # Jumlah frame dari full/progress.json proyek (11 Des 2026):
+          # total tersisa 1.812 frame; a_v3 + b_v3 sudah 90/90 di VM.
+          all_scenes = [
+              ("c1", "scene_c1.py", "frames_c1", 126),
+              ("c2", "scene_c2.py", "frames_c2", 96),
+              ("d1", "scene_d1.py", "frames_d1", 123),
+              ("d2", "scene_d2.py", "frames_d2", 180),
+              ("e1", "scene_e1.py", "frames_e1", 174),
+              ("e2", "scene_e2.py", "frames_e2", 201),
+              ("f1", "scene_f1.py", "frames_f1", 144),
+              ("f2", "scene_f2.py", "frames_f2", 249),
+              ("g", "scene_g.py", "frames_g", 231),
+              ("g2", "scene_g2.py", "frames_g2", 27),
+              ("h", "scene_h.py", "frames_h", 126),
+              ("i", "scene_i.py", "frames_i", 135),
+          ]
+          only = os.environ.get("SCENE_INPUT", "all").strip()
+          if only == "all":
+              chosen = all_scenes
+          else:
+              chosen = [s for s in all_scenes if s[0] == only]
+              if not chosen:
+                  raise SystemExit(f"scene tidak dikenal: {only}")
+          matrix = {"include": [
+              {"tag": t, "script": s, "frames_dir": d, "frames": n}
+              for (t, s, d, n) in chosen
+          ]}
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps(matrix) + "\n")
+          print(f"Scene yang dirender: {[s[0] for s in chosen]} "
+                f"({sum(s[3] for s in chosen)} frame)")
+          PY
+
+  render:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Pasang dependensi sistem (OpenGL software + Xvfb)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libgl1 libegl1 libxkbcommon0 libxi6 libxrender1 libsm6 \
+            libxxf86vm1 libxfixes3 libfontconfig1 xvfb curl ca-certificates
+
+      - name: Unduh Blender 4.2.9
+        run: |
+          mkdir -p /tmp/blender
+          cd /tmp/blender
+          if ! curl -fL --retry 3 --retry-delay 10 -o blender.tar.xz "$BLENDER_URL"; then
+            echo "CDN resmi gagal, coba mirror NLUUG..."
+            curl -fL --retry 3 --retry-delay 10 -o blender.tar.xz "$BLENDER_MIRROR_URL"
+          fi
+          ls -lh blender.tar.xz
+          tar -xf blender.tar.xz
+          ./blender-4.2.9-linux-x64/blender --version
+
+      - name: Salin repo ke path proyek (BASE hardcode tt_common.py)
+        run: |
+          mkdir -p "$PROJECT_DIR"
+          cp -a "$GITHUB_WORKSPACE/." "$PROJECT_DIR/"
+          ls "$PROJECT_DIR" | head -30
+          test -f "$PROJECT_DIR/${{ matrix.script }}" || { echo "Script ${{ matrix.script }} tidak ditemukan!"; exit 1; }
+          test -f "$PROJECT_DIR/tt_common.py" || { echo "tt_common.py tidak ditemukan!"; exit 1; }
+          test -d "$PROJECT_DIR/textures" || { echo "Folder textures/ tidak ditemukan!"; exit 1; }
+
+      - name: Render scene ${{ matrix.tag }} (${{ matrix.frames }} frame)
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          echo "Render ${{ matrix.tag }}: target ${{ matrix.frames }} frame"
+          # Dua percobaan; script scene idempotent (frame valid dilewati),
+          # jadi percobaan ke-2 hanya merender frame yang belum jadi.
+          attempt=1
+          while [ $attempt -le 2 ]; do
+            set +e
+            xvfb-run -a -s "-screen 0 1280x1024x24" \
+              /tmp/blender/blender-4.2.9-linux-x64/blender -b --python "${{ matrix.script }}"
+            ec=$?
+            set -e
+            echo "Percobaan $attempt exit=$ec"
+            if [ $ec -eq 0 ]; then break; fi
+            attempt=$((attempt + 1))
+            [ $attempt -le 2 ] && sleep 20
+          done
+          if [ $ec -ne 0 ]; then
+            echo "Render scene ${{ matrix.tag }} GAGAL setelah 2 percobaan"
+            exit 1
+          fi
+
+      - name: Verifikasi jumlah frame
+        run: |
+          n=$(ls "$PROJECT_DIR/${{ matrix.frames_dir }}"/f_*.png 2>/dev/null | wc -l)
+          echo "Frame hasil: $n / ${{ matrix.frames }}"
+          if [ "$n" -lt "${{ matrix.frames }}" ]; then
+            echo "ERROR: frame kurang (diharapkan ${{ matrix.frames }}, dapat $n)"
+            exit 1
+          fi
+
+      - name: Siapkan folder artifact (di dalam workspace)
+        run: |
+          dest="$GITHUB_WORKSPACE/artifacts/frames-${{ matrix.tag }}"
+          mkdir -p "$dest"
+          cp "$PROJECT_DIR/${{ matrix.frames_dir }}"/f_*.png "$dest/"
+          cp "$PROJECT_DIR/out_${{ matrix.tag }}/still.png" "$dest/" 2>/dev/null || echo "still.png tidak ada, lanjut"
+          echo "Isi artifact: $(ls "$dest" | wc -l) file"
+
+      - name: Upload artifact frames-${{ matrix.tag }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.tag }}
+          path: artifacts/frames-${{ matrix.tag }}
+          retention-days: 90
+          if-no-files-found: error
+          compression-level: 6
